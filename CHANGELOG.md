@@ -5,6 +5,18 @@ All notable changes to Message Sweeper are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] — 2026-12-08
+
+### Changed
+
+- Message Sweeper is now marked as tested with NVDA 2027.1. NVDA 2027.1
+  breaks add-on compatibility, and NVDA disables an add-on whose manifest
+  names an older version as the last one tested, so without this change the
+  add-on would be blocked as incompatible once NVDA 2027.1 is released. None
+  of the APIs that NVDA 2027.1 removes are used by this add-on, and it has
+  been run on a 2027.1 beta, braille output included, without a change in
+  behavior. Nothing else changes in this release.
+
 ## [1.1.0] — 2026-08-25
 
 ### Changed
