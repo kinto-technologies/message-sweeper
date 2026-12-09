@@ -13,6 +13,7 @@ import os
 import sys
 import types
 import unittest
+from contextlib import ExitStack
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "addon"))
@@ -71,6 +72,7 @@ if "_" not in dir(builtins):
     builtins._ = lambda x: x
 
 import msTeams
+from shared.config import DEFAULTS
 from shared.fetcher import TitleCache
 from shared import state
 
@@ -90,19 +92,32 @@ class _GainFocusHarness(unittest.TestCase):
         obj.name = name
         return obj
 
-    def _run(self, obj):
-        """event_gainFocus を実行し、観測結果を返す。"""
+    def _run(self, obj, **config_overrides):
+        """event_gainFocus を実行し、観測結果を返す。
+
+        設定を渡さない呼び出しは同梱の既定値で走る（サマリーは after、
+        リンク失敗時は host）。`summary_position="before"` のように渡すと、
+        その項目だけを差し替えた設定で走る。設定は DEFAULTS を土台にする
+        ので、絵文字のラン長のような他の項目は既定のまま効く。
+        """
         spoken = []
         next_handler = MagicMock()
 
         speech_mock = MagicMock()
         speech_mock.speakMessage.side_effect = lambda text: spoken.append(text)
 
-        with patch("msTeams.speech", speech_mock), \
-                patch("msTeams.braille"), \
-                patch("msTeams.api"), \
-                patch("msTeams.queueHandler"), \
-                patch("msTeams.threading.Thread") as thread_mock:
+        with ExitStack() as stack:
+            stack.enter_context(patch("msTeams.speech", speech_mock))
+            stack.enter_context(patch("msTeams.braille"))
+            stack.enter_context(patch("msTeams.api"))
+            stack.enter_context(patch("msTeams.queueHandler"))
+            thread_mock = stack.enter_context(
+                patch("msTeams.threading.Thread"))
+            if config_overrides:
+                values = dict(DEFAULTS)
+                values.update(config_overrides)
+                stack.enter_context(
+                    patch("shared.config.get_config", lambda key: values[key]))
             self.am.event_gainFocus(obj, next_handler)
 
         return types.SimpleNamespace(
@@ -165,16 +180,15 @@ class TestNoUrlPath(_GainFocusHarness):
 
     def test_emoji_run_is_summarized_after_the_body(self):
         # 装飾として並んだ絵文字は本文から外れ、まとめとして本文と時刻の間に
-        # 入る。まとめのラベルが絵文字そのものになるのは現在の挙動で、この
-        # リファクタで変えるものではない。
+        # 入る。まとめは絵文字1文字を名前にして個数を数えるので、除去したランを
+        # 並べ直して読み上げることはない。
         obj = self._grouping(
             "UserName1 プロジェクト完了おめでとう \U0001F389\U0001F389\U0001F389"
             "\U0001F389 最高でした 2026年3月18日 10:29.")
         r = self._run(obj)
         self.assertEqual(
             ["UserName1 プロジェクト完了おめでとう 最高でした. "
-             "メッセージの絵文字: \U0001F389\U0001F389\U0001F389\U0001F389"
-             "1こ. 2026年3月18日 10:29"],
+             "メッセージの絵文字: \U0001F3894こ. 2026年3月18日 10:29"],
             r.spoken)
 
     def test_nothing_left_to_say_falls_through(self):
@@ -229,6 +243,196 @@ class TestUrlPath(_GainFocusHarness):
             ["UserName2 本文です",
              "Link: example.com (Title unavailable). 2026年3月6日 11:28"],
             r.spoken)
+
+
+class TestEmojiSummaryPosition(_GainFocusHarness):
+    """絵文字サマリーの位置。既定の after は TestNoUrlPath が押さえている。
+
+    before と off は 1.1.0 の移送で Teams 側から固定が外れていた区間。
+    off でも本文からの除去は変わらない（黙らせるのはサマリーだけ）ことを
+    含めて押さえ直す。
+    """
+
+    NAME = (
+        "UserName1 プロジェクト完了おめでとう "
+        "\U0001F389\U0001F389\U0001F389\U0001F389 最高でした "
+        "2026年3月18日 10:29."
+    )
+
+    def test_summary_goes_before_the_body_when_configured(self):
+        r = self._run(self._grouping(self.NAME), summary_position="before")
+        text = r.spoken[0]
+        self.assertLess(text.index("絵文字"), text.index("最高でした"))
+        # Teams は送信者を本文と分けて持たない（parse_teams_message の
+        # sender は常に空文字）ため、before はメッセージのいちばん先頭に
+        # 入る。送信者名を別に持つ Slack では送信者の後ろに入る。この違いを
+        # 仕様として固定する。
+        self.assertTrue(text.startswith("メッセージの絵文字"))
+
+    def test_summary_is_suppressed_when_off(self):
+        r = self._run(self._grouping(self.NAME), summary_position="off")
+        text = r.spoken[0]
+        self.assertNotIn("絵文字", text)
+        # off はサマリーを黙らせるだけ。本文から連続ランを外す動作は残る。
+        self.assertNotIn("\U0001F389", text)
+        self.assertIn("プロジェクト完了おめでとう 最高でした", text)
+
+
+class TestLinkFailureModes(_GainFocusHarness):
+    """タイトルが取れなかったときの言い方。既定の host は TestUrlPath が押さえている。"""
+
+    URL = "https://example.com/page"
+
+    def _cached_failure(self, **overrides):
+        """タイトル取得が失敗した状態をキャッシュに置いてから読み上げる。"""
+        msTeams.AppModule._title_cache.put(self.URL, None)
+        obj = self._grouping(
+            "UserName2 リンク %s 本文です 2026年3月6日 11:28." % self.URL)
+        return self._run(obj, **overrides)
+
+    def test_silent_mode_says_nothing_about_the_link(self):
+        r = self._cached_failure(link_failure_announce="silent")
+        # 本文と時刻は読む。リンクについては一言も言わない。
+        self.assertEqual(["UserName2 本文です", "2026年3月6日 11:28"], r.spoken)
+
+    def test_silent_mode_with_no_time_adds_no_second_utterance(self):
+        # リンクも時刻も言うことが無いときは、2つ目の読み上げを起こさない。
+        msTeams.AppModule._title_cache.put(self.URL, None)
+        # 時刻の無い形は日本語と判定されない（Teams の日本語判定は時刻の
+        # 表記を手がかりにする）ので、英語 UI の形で書く。日本語の形で書くと
+        # 「リンク」が本文に残り、この確認の焦点がぼやける。
+        obj = self._grouping("UserName2 link %s Body text" % self.URL)
+        r = self._run(obj, link_failure_announce="silent")
+        self.assertEqual(["UserName2 Body text"], r.spoken)
+
+    def test_label_mode_says_only_that_the_title_is_unavailable(self):
+        r = self._cached_failure(link_failure_announce="label")
+        self.assertEqual(
+            ["UserName2 本文です",
+             "Link: Title unavailable. 2026年3月6日 11:28"],
+            r.spoken)
+
+    def test_url_mode_reads_the_url(self):
+        r = self._cached_failure(link_failure_announce="url")
+        self.assertEqual(
+            ["UserName2 本文です",
+             "Link: %s. 2026年3月6日 11:28" % self.URL],
+            r.spoken)
+
+
+class TestFetchThreadBody(_GainFocusHarness):
+    """バックグラウンドスレッドが実際に行う処理（取得・キャッシュ・キュー投入）。
+
+    上の TestUrlPath はスレッドが起動されたかどうかまでしか見ていない。
+    ここでは起動された target を取り出して呼び、X のポストだけが oEmbed に
+    回ることと、読み上げが NVDA のイベントキュー経由であることを固定する。
+    """
+
+    def _thread_body(self, name):
+        """event_gainFocus を実行し、スレッドが行う処理を呼べる形で返す。
+
+        target は束縛メソッドで、引数は Thread の args に載る。ここで畳んで
+        おかないと、テスト側が渡し方を知っている必要が出る。
+        """
+        obj = self._grouping(name)
+        with patch("msTeams.speech"), \
+                patch("msTeams.braille"), \
+                patch("msTeams.api"), \
+                patch("msTeams.queueHandler"), \
+                patch("msTeams.threading.Thread") as thread_mock:
+            self.am.event_gainFocus(obj, MagicMock())
+        kwargs = thread_mock.call_args.kwargs
+        target = kwargs["target"]
+        args = kwargs["args"]
+        return lambda: target(*args)
+
+    def test_page_title_is_fetched_cached_and_queued(self):
+        url = "https://example.com/articles/abc123"
+        run_thread_body = self._thread_body(
+            "UserName2 リンク %s 気になる記事 2026年3月6日 11:28." % url)
+
+        queue_mock = MagicMock()
+        with patch("msTeams.fetch_page_title",
+                   return_value="サンプル記事タイトル") as fetch_mock, \
+                patch("msTeams.fetch_x_post_via_oembed") as oembed_mock, \
+                patch("msTeams.queueHandler", queue_mock):
+            run_thread_body()
+
+        fetch_mock.assert_called_once_with(url)
+        self.assertFalse(oembed_mock.called)
+        self.assertEqual("サンプル記事タイトル",
+                         msTeams.AppModule._title_cache.get(url))
+        # 別スレッドから speech を直接触らず、イベントキューに積んで読ませる。
+        self.assertTrue(queue_mock.queueFunction.called)
+        queued = queue_mock.queueFunction.call_args.args
+        self.assertEqual(self.am._announce_titles, queued[1])
+        self.assertEqual({url: "サンプル記事タイトル"}, queued[3])
+
+    def test_x_post_uses_oembed_instead_of_the_page_title(self):
+        # X のページは本文が JavaScript で入るので <title> からは取れない。
+        # oEmbed に回す経路が Teams 側でも生きていることを固定する。
+        url = "https://x.com/example_user/status/1234567890123456789"
+        run_thread_body = self._thread_body(
+            "UserName2 リンク %s 見てください 2026年3月6日 11:28." % url)
+
+        with patch("msTeams.fetch_page_title") as fetch_mock, \
+                patch("msTeams.fetch_x_post_via_oembed",
+                      return_value="架空のポスト本文") as oembed_mock, \
+                patch("msTeams.queueHandler"):
+            run_thread_body()
+
+        oembed_mock.assert_called_once_with(url)
+        self.assertFalse(fetch_mock.called)
+        self.assertEqual("架空のポスト本文",
+                         msTeams.AppModule._title_cache.get(url))
+
+
+class TestNextHandlerFailures(_GainFocusHarness):
+    """next_handler が例外を投げても、整形済みの読み上げまで到達させる。
+
+    NVDA 側の既定処理が失敗するのはこちらの責任ではないが、そこで例外が
+    抜けると整形済みの読み上げも消える。利用者から見れば「メッセージが
+    黙る」ので、各経路で読み上げが生き残ることを固定する。
+    """
+
+    def _run_with_failing_next(self, name, role=None):
+        obj = self._grouping(name)
+        if role is not None:
+            obj.role = role
+        spoken = []
+        speech_mock = MagicMock()
+        speech_mock.speakMessage.side_effect = lambda text: spoken.append(text)
+
+        def _boom():
+            raise RuntimeError("next_handler failed")
+
+        with patch("msTeams.speech", speech_mock), \
+                patch("msTeams.braille"), \
+                patch("msTeams.api"), \
+                patch("msTeams.queueHandler"), \
+                patch("msTeams.threading.Thread"):
+            self.am.event_gainFocus(obj, _boom)
+        return spoken
+
+    def test_no_url_path_survives(self):
+        spoken = self._run_with_failing_next(
+            "UserName1 本日は晴天なり 2026年3月18日 10:29.")
+        self.assertEqual(1, len(spoken))
+        self.assertIn("本日は晴天なり", spoken[0])
+
+    def test_url_path_survives(self):
+        spoken = self._run_with_failing_next(
+            "UserName2 リンク https://example.com/page 気になる記事 "
+            "2026年3月6日 11:28.")
+        self.assertEqual(1, len(spoken))
+        self.assertIn("気になる記事", spoken[0])
+
+    def test_non_grouping_path_stays_silent(self):
+        # 組み替えない経路。例外は飲むが、こちらから読み上げてはいけない。
+        spoken = self._run_with_failing_next(
+            "UserName1 本日は晴天なり 2026年3月18日 10:29.",
+            role=_ct.Role.LISTITEM)
+        self.assertEqual([], spoken)
 
 
 if __name__ == "__main__":
